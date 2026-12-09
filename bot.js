@@ -29,6 +29,7 @@ import {
   feeToPercent,
   formatUptime,
   formatPrices,
+  orientPool,
   buildPoolKeyboard
 } from "./src/core.js";
 
@@ -411,6 +412,12 @@ async function sendTelegram(text, extra = {}, options = {}) {
 async function getTokenMeta(address) {
   const addr = ethers.getAddress(address);
   if (tokenCache.has(addr)) return tokenCache.get(addr);
+  // PancakeSwap Infinity 用 address(0) 表示原生 BNB：它不是合约，查 symbol/decimals 只会失败
+  if (addr === ethers.ZeroAddress) {
+    const bnb = { address: addr, symbol: "BNB", decimals: 18 };
+    tokenCache.set(addr, bnb);
+    return bnb;
+  }
   const c = new ethers.Contract(addr, ERC20_ABI, provider);
   const meta = { address: addr, symbol: shortAddr(addr), decimals: 18 };
   try {
@@ -518,6 +525,27 @@ function isTargetTx(tx) {
 
 // ---------------- 消息构造 ----------------
 
+// 新池告警里的「初始价格」和「合约」两块，按「代币 / 计价币」方向（view = orientPool 的结果）：
+// 先写 1 代币 ≈ ? 计价币（和 PancakeSwap 池子页「0.075 USDT = 1 STRN」同一个数），代币合约在前。
+function poolPriceAndContractLines(view) {
+  const base = escapeHtml(view.base.symbol);
+  const quote = escapeHtml(view.quote.symbol);
+  const lines = [];
+  if (view.basePrice) {
+    lines.push(
+      `💰 <b>初始价格</b>`,
+      `1 ${base} ≈ <code>${view.basePrice}</code> ${quote}`,
+      `1 ${quote} ≈ <code>${view.quotePrice}</code> ${base}`,
+      ``
+    );
+  }
+  lines.push(
+    `🪙 <b>${base} 合约：</b><code>${view.base.address}</code>`,
+    `💵 <b>${quote} 合约：</b><code>${view.quote.address}</code>`
+  );
+  return lines;
+}
+
 async function buildAlertMessage(tx, blockNumber, parsed, receipt) {
   const key = parsed.args.key ?? parsed.args[0];
   const inputCurrency0 = ethers.getAddress(key.currency0 ?? key[0]);
@@ -547,8 +575,9 @@ async function buildAlertMessage(tx, blockNumber, parsed, receipt) {
     computePoolId(currency0, currency1, hooks, poolManager, fee, parameters);
 
   const [t0, t1] = await Promise.all([getTokenMeta(currency0), getTokenMeta(currency1)]);
-  const pair = `${t0.symbol} / ${t1.symbol}`;
   const prices = formatPrices(sqrtPriceX96, t0.decimals, t1.decimals);
+  const view = orientPool(t0, t1, prices);
+  const pair = view.pair;
   const poolUrl = pancakePoolUrl(poolId);
 
   const poolInfo = poolId
@@ -573,25 +602,14 @@ async function buildAlertMessage(tx, blockNumber, parsed, receipt) {
     `🚨 <b>Binance Alpha代币 上线前信号｜${escapeHtml(pair)}</b>`,
     ``,
     `🟢 <b>状态：</b>Alpha 流动性池已初始化`,
-    ``
-  ];
-  if (prices) {
-    lines.push(
-      `💰 <b>初始价格</b>`,
-      `1 ${escapeHtml(t0.symbol)} ≈ <code>${prices.forward}</code> ${escapeHtml(t1.symbol)}`,
-      `1 ${escapeHtml(t1.symbol)} ≈ <code>${prices.inverse}</code> ${escapeHtml(t0.symbol)}`,
-      ``
-    );
-  }
-  lines.push(
-    `🪙 <b>${escapeHtml(t0.symbol)} 合约：</b><code>${currency0}</code>`,
-    `💵 <b>${escapeHtml(t1.symbol)} 合约：</b><code>${currency1}</code>`,
+    ``,
+    ...poolPriceAndContractLines(view),
     ``,
     `⏰ <b>开始时间：</b>${escapeHtml(formatUiTime(startTimestamp, TIMEZONE))}`,
     `🧩 <b>PoolId：</b><code>${shortPoolId(poolId)}</code>`,
     `📦 <b>区块：</b><code>${blockNumber}</code>`,
     `🔎 <b>Tx：</b><a href="https://bscscan.com/tx/${tx.hash}">${shortAddr(tx.hash)}</a>`
-  );
+  ];
 
   const reply_markup = buildPoolKeyboard({ poolId, txHash: tx.hash });
 
@@ -609,8 +627,9 @@ async function buildAlertMessage(tx, blockNumber, parsed, receipt) {
 // creator = 建池交易的发起钱包（通常是项目方，经 CLPositionManager 建池 + 加流动性）。
 async function buildInitEventMessage(ev, creator) {
   const [t0, t1] = await Promise.all([getTokenMeta(ev.currency0), getTokenMeta(ev.currency1)]);
-  const pair = `${t0.symbol} / ${t1.symbol}`;
   const prices = formatPrices(ev.sqrtPriceX96, t0.decimals, t1.decimals);
+  const view = orientPool(t0, t1, prices);
+  const pair = view.pair;
   const poolInfo = {
     poolId: ev.poolId,
     token0: t0,
@@ -630,26 +649,15 @@ async function buildInitEventMessage(ev, creator) {
     `🚨 <b>Binance Alpha代币 上线前信号｜${escapeHtml(pair)}</b>`,
     ``,
     `🟢 <b>状态：</b>Alpha 流动性池已初始化`,
-    ``
-  ];
-  if (prices) {
-    lines.push(
-      `💰 <b>初始价格</b>`,
-      `1 ${escapeHtml(t0.symbol)} ≈ <code>${prices.forward}</code> ${escapeHtml(t1.symbol)}`,
-      `1 ${escapeHtml(t1.symbol)} ≈ <code>${prices.inverse}</code> ${escapeHtml(t0.symbol)}`,
-      ``
-    );
-  }
-  lines.push(
-    `🪙 <b>${escapeHtml(t0.symbol)} 合约：</b><code>${ev.currency0}</code>`,
-    `💵 <b>${escapeHtml(t1.symbol)} 合约：</b><code>${ev.currency1}</code>`,
+    ``,
+    ...poolPriceAndContractLines(view),
     ``,
     `⏰ <b>开始时间：</b>待定（等待 setPoolStartedTimestamp）`,
     creator ? `👤 <b>建池钱包：</b><code>${creator}</code>` : null,
     `🧩 <b>PoolId：</b><code>${shortPoolId(ev.poolId)}</code>`,
     `📦 <b>区块：</b><code>${ev.blockNumber}</code>`,
     `🔎 <b>Tx：</b><a href="https://bscscan.com/tx/${ev.txHash}">${shortAddr(ev.txHash)}</a>`
-  );
+  ];
 
   const reply_markup = buildPoolKeyboard({
     poolId: ev.poolId,
@@ -670,8 +678,9 @@ async function buildAddOwnersMessage(tx, blockNumber, parsed) {
   const poolId = String(parsed.args.poolId ?? parsed.args[0]).toLowerCase();
   const owners = (parsed.args.owners ?? parsed.args[1] ?? []).map((a) => ethers.getAddress(a));
   const cached = poolCache.get(poolId);
-  const pair = cached ? `${cached.token0.symbol} / ${cached.token1.symbol}` : null;
-  const tokenSymbol = cached ? escapeHtml(cached.token0.symbol) : "该代币";
+  const view = cached ? orientPool(cached.token0, cached.token1, null) : null;
+  const pair = view ? view.pair : null;
+  const tokenSymbol = view ? escapeHtml(view.base.symbol) : "该代币";
 
   const lines = [
     `🧩 <b>Binance Alpha 上线前信号更新｜${pair ? escapeHtml(pair) : "未知池子"}</b>`,
@@ -715,8 +724,9 @@ async function buildPoolStartedMessage(tx, blockNumber, parsed) {
   const poolId = String(parsed.args.poolId ?? parsed.args[0]).toLowerCase();
   const ts = Number(parsed.args.timestamp ?? parsed.args[1]);
   const cached = poolCache.get(poolId);
-  const pair = cached ? `${cached.token0.symbol} / ${cached.token1.symbol}` : null;
-  const tokenSymbol = cached ? escapeHtml(cached.token0.symbol) : "该代币";
+  const view = cached ? orientPool(cached.token0, cached.token1, null) : null;
+  const pair = view ? view.pair : null;
+  const tokenSymbol = view ? escapeHtml(view.base.symbol) : "该代币";
   const when = escapeHtml(formatUiTime(ts, TIMEZONE));
   const diffSec = ts - Math.floor(Date.now() / 1000);
   const countdown = Number.isFinite(diffSec)
@@ -784,21 +794,28 @@ async function buildPoolInfoCard(poolId) {
   }
 
   const current = await getCurrentPoolPrice(pool);
+  // 初始价格按存下来的 sqrtPriceX96 重新算（旧版本缓存里的 price 是按固定小数位格式化的字符串，0.075 存成了 0.08）
+  const initPrices =
+    (pool.sqrtPriceX96 &&
+      formatPrices(pool.sqrtPriceX96, pool.token0.decimals, pool.token1.decimals)) ||
+    pool.price;
+  const view = orientPool(pool.token0, pool.token1, initPrices);
+  const currentView = current?.price ? orientPool(pool.token0, pool.token1, current.price) : null;
+  const base = escapeHtml(view.base.symbol);
+  const quote = escapeHtml(view.quote.symbol);
   const lines = [
-    `🔎 <b>Pool Info</b> | ${escapeHtml(`${pool.token0.symbol} / ${pool.token1.symbol}`)}`,
+    `🔎 <b>Pool Info</b> | ${escapeHtml(view.pair)}`,
     ``,
     `<b>PoolId:</b> <code>${pid}</code>`,
     `<b>PancakeSwap:</b> <a href="${url}">🥞 Open Pool</a>`,
     `<b>手续费:</b> <code>${pool.fee}</code>，约 ${feeToPercent(pool.fee)}`
   ];
-  if (pool.price) {
-    lines.push(
-      `<b>初始价格:</b> 1 ${escapeHtml(pool.token0.symbol)} ≈ <code>${pool.price.forward}</code> ${escapeHtml(pool.token1.symbol)}`
-    );
+  if (view.basePrice) {
+    lines.push(`<b>初始价格:</b> 1 ${base} ≈ <code>${view.basePrice}</code> ${quote}`);
   }
-  if (current?.price) {
+  if (currentView?.basePrice) {
     lines.push(
-      `<b>当前价格:</b> 1 ${escapeHtml(pool.token0.symbol)} ≈ <code>${current.price.forward}</code> ${escapeHtml(pool.token1.symbol)}`,
+      `<b>当前价格:</b> 1 ${base} ≈ <code>${currentView.basePrice}</code> ${quote}`,
       `<b>当前 tick:</b> <code>${current.tick}</code>`
     );
   } else {
@@ -814,8 +831,8 @@ async function buildPoolInfoCard(poolId) {
     poolId: pid,
     txHash: pool.initTx,
     secondRow: [
-      { text: pool.token0.symbol || "Token0", url: bscscanTokenUrl(pool.token0.address) },
-      { text: pool.token1.symbol || "Token1", url: bscscanTokenUrl(pool.token1.address) }
+      { text: view.base.symbol || "Token", url: bscscanTokenUrl(view.base.address) },
+      { text: view.quote.symbol || "Quote", url: bscscanTokenUrl(view.quote.address) }
     ]
   });
   return { text: lines.join("\n"), reply_markup };

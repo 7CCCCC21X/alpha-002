@@ -342,24 +342,61 @@ export function inversePriceFromSqrtX96(sqrtPriceX96, decimals0, decimals1, prec
   return formatScaledInteger(numerator / denominator, precision);
 }
 
-// 返回 { forward, inverse } 两个方向的展示价格（千分位 + 小数位精简）
+// 返回 { forward, inverse } 两个方向的展示价格：forward = 1 token0 ≈ ? token1，inverse = 1 token1 ≈ ? token0。
+// 两个方向都按有效数字格式化：哪边是 USDT 取决于地址大小（USDT 地址小时它是 token0），不能假设某个方向一定是小数。
 export function formatPrices(sqrtPriceX96, decimals0, decimals1) {
   try {
     const fwd = Number(priceFromSqrtX96(sqrtPriceX96, decimals0, decimals1));
     const inv = Number(inversePriceFromSqrtX96(sqrtPriceX96, decimals0, decimals1));
-    return { forward: formatUiNumber(fwd, 8), inverse: formatUiNumber(inv, 2) };
+    return { forward: formatPrice(fwd), inverse: formatPrice(inv) };
   } catch {
     return null;
   }
 }
 
-// 价格 / 数字的人类可读展示：小于 0.0001 用两位有效数字，否则千分位
-export function formatUiNumber(value, maxFractionDigits = 2) {
+// 价格展示：按有效数字（默认 6 位）取舍而不是固定小数位，去掉末尾的 0，不用科学计数法，≥1 的加千分位。
+// 0.075 → "0.075"，13.3333333 → "13.3333"，0.0000015 → "0.0000015"，666666.67 → "666,667"
+export function formatPrice(value, sig = 6) {
   const n = Number(value);
   if (!Number.isFinite(n)) return String(value);
   if (n === 0) return "0";
-  if (Math.abs(n) < 0.0001) return n.toPrecision(2).replace(/\.?0+$/, "");
-  return n.toLocaleString("en-US", { maximumFractionDigits: maxFractionDigits });
+  const intDigits = Math.floor(Math.log10(Math.abs(n))) + 1; // 小于 1 时 ≤ 0（0.075 → -1）
+  const decimals = Math.min(100, Math.max(0, sig - intDigits));
+  if (Math.abs(n) >= 1) return n.toLocaleString("en-US", { maximumFractionDigits: decimals });
+  return n.toFixed(decimals).replace(/\.?0+$/, "");
+}
+
+// BSC 上常见的计价币（小写地址 → 优先级，越大越像「计价币」）。2026-12 链上核对过 symbol。
+// 原生 BNB 在 PancakeSwap Infinity 里是 address(0)。
+const QUOTE_TOKEN_RANK = new Map([
+  ["0x55d398326f99059ff775485246999027b3197955", 2], // USDT（BSC-USD）
+  ["0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d", 2], // USDC
+  ["0xe9e7cea3dedca5984780bafc599bd69add087d56", 2], // BUSD
+  ["0xc5f0f7b66764f6ec8c8dff7ba683102295e16409", 2], // FDUSD
+  ["0x8d0d000ee44948fc98c9b98a4fa4921476f08b0d", 2], // USD1
+  ["0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c", 1], // WBNB
+  ["0x0000000000000000000000000000000000000000", 1] // 原生 BNB
+]);
+
+export function quoteRank(address) {
+  return QUOTE_TOKEN_RANK.get(String(address || "").toLowerCase()) ?? 0;
+}
+
+// 按「代币 / 计价币」组织展示（PancakeSwap 页面也是这个方向：0.075 USDT = 1 STRN）。
+// t0 / t1：{ address, symbol, decimals }；prices：formatPrices 的结果。
+// token1 更像计价币（或两边一样）时保持原顺序；token0 是计价币（如 USDT 地址更小）时翻转。
+// 返回 { base, quote, pair: "代币 / 计价币", basePrice: 1 代币 ≈ ? 计价币, quotePrice: 1 计价币 ≈ ? 代币 }
+export function orientPool(t0, t1, prices) {
+  const flip = quoteRank(t0?.address) > quoteRank(t1?.address);
+  const base = flip ? t1 : t0;
+  const quote = flip ? t0 : t1;
+  return {
+    base,
+    quote,
+    pair: `${base?.symbol} / ${quote?.symbol}`,
+    basePrice: prices ? (flip ? prices.inverse : prices.forward) : null,
+    quotePrice: prices ? (flip ? prices.forward : prices.inverse) : null
+  };
 }
 
 export function shortHash(value, head = 6, tail = 4) {

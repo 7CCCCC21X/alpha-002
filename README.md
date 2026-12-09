@@ -251,6 +251,12 @@ railway.json      Railway 部署配置
 开始时间、PoolId（精简）、区块、Tx + 按钮。代币合约直接放在正文里（`<code>` 可一键复制）。
 不再显示手续费 / From / Hooks / PoolManager / Parameters / sqrtPriceX96 等技术字段。
 
+- **币对方向**：固定写成「代币 / 计价币」，和 PancakeSwap 池子页一致（`0.075 USDT = 1 STRN` → `1 STRN ≈ 0.075 USDT`）。
+  计价币优先级：USDT / USDC / BUSD / FDUSD / USD1 > WBNB / BNB。链上 token0 是按地址大小排的，USDT 地址小，
+  常常是 token0，所以不能直接按 token0 / token1 展示。
+- **价格精度**：按 6 位有效数字，去掉末尾 0，不用科学计数法：`0.075`、`13.3333`、`0.0000015`、`666,667`。
+  （旧版反向价格固定 2 位小数，0.075 会显示成 0.08。）
+
 `initializePool`：
 
 ```
@@ -258,7 +264,7 @@ railway.json      Railway 部署配置
 🟢 状态：Alpha 流动性池已初始化
 💰 初始价格
 1 NEX ≈ 0.0000015 USDT
-1 USDT ≈ 666,666.67 NEX
+1 USDT ≈ 666,667 NEX
 🪙 NEX 合约：0x365DE036A1F7dcCb621530d517133521debB2013
 💵 USDT 合约：0x55d398326f99059fF775485246999027B3197955
 ⏰ 开始时间：2026/05/20 22:00 北京 (UTC+8)
