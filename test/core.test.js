@@ -21,12 +21,17 @@ import {
   priceFromSqrtX96,
   inversePriceFromSqrtX96,
   formatPrices,
-  formatUiNumber,
+  formatPrice,
+  orientPool,
+  quoteRank,
   shortPoolId,
   formatUiTime,
   humanizeNumberString,
   buildPoolKeyboard,
   findFirstNonceIncrease,
+  parseRpcUrls,
+  maskRpcUrl,
+  maskUrlsInText,
   iface
 } from "../src/core.js";
 
@@ -262,17 +267,90 @@ describe("price math (real NEX/BSC-USD pool)", () => {
   });
 });
 
-describe("formatUiNumber", () => {
-  it("uses 2 significant figures for tiny values", () => {
-    expect(formatUiNumber(0.0000015, 8)).toBe("0.0000015");
+describe("price display (real STRN pool, USDT is token0)", () => {
+  // 2026-12 BSC 区块 138240811 的 Initialize 事件：currency0 = USDT(18)，currency1 = STRN(18)。
+  // PancakeSwap 池子页显示 0.075 USDT = 1 STRN；旧版按固定 2 位小数显示成了 0.08。
+  const sqrt = "289300345324985299295434785749";
+  const usdt = { address: "0x55d398326f99059fF775485246999027B3197955", symbol: "USDT" };
+  const strn = { address: "0x9b0189B80C7041c98cE354531e039b8f0fa7258D", symbol: "STRN" };
+
+  it("formats both directions with significant digits, not fixed decimals", () => {
+    expect(formatPrices(sqrt, 18, 18)).toEqual({ forward: "13.3333", inverse: "0.075" });
+  });
+
+  it("orients the pair as token / quote, like the PancakeSwap pool page", () => {
+    const view = orientPool(usdt, strn, formatPrices(sqrt, 18, 18));
+    expect(view.pair).toBe("STRN / USDT");
+    expect(view.base).toBe(strn);
+    expect(view.quote).toBe(usdt);
+    expect(view.basePrice).toBe("0.075");
+    expect(view.quotePrice).toBe("13.3333");
+  });
+});
+
+describe("formatPrice", () => {
+  it("keeps 6 significant digits instead of a fixed number of decimals", () => {
+    expect(formatPrice(0.075)).toBe("0.075");
+    expect(formatPrice(0.0749999999999)).toBe("0.075");
+    expect(formatPrice(0.123456789)).toBe("0.123457");
+    expect(formatPrice(13.333333333)).toBe("13.3333");
+    expect(formatPrice(1.5)).toBe("1.5");
+  });
+  it("shows tiny prices in full, without exponent notation", () => {
+    expect(formatPrice(0.0000015)).toBe("0.0000015");
+    expect(formatPrice(0.00000123456789)).toBe("0.00000123457");
+    expect(formatPrice(1e-9)).toBe("0.000000001");
   });
   it("uses thousands separators for large values", () => {
-    expect(formatUiNumber(666666.666, 2)).toBe("666,666.67");
-    expect(formatUiNumber(1000, 2)).toBe("1,000");
+    expect(formatPrice(666666.666)).toBe("666,667");
+    expect(formatPrice(1234.5678)).toBe("1,234.57");
+    expect(formatPrice(1000)).toBe("1,000");
+  });
+  it("trims values that round up to a whole number", () => {
+    expect(formatPrice(0.99999999)).toBe("1");
   });
   it("handles zero and non-finite", () => {
-    expect(formatUiNumber(0)).toBe("0");
-    expect(formatUiNumber("x")).toBe("x");
+    expect(formatPrice(0)).toBe("0");
+    expect(formatPrice("x")).toBe("x");
+  });
+});
+
+describe("orientPool", () => {
+  const prices = { forward: "F", inverse: "I" };
+  const tok = (address, symbol) => ({ address, symbol });
+  const USDT = tok("0x55d398326f99059fF775485246999027B3197955", "USDT");
+  const WBNB = tok("0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c", "WBNB");
+  const BNB = tok(ethers.ZeroAddress, "BNB");
+  const NEX = tok("0x1111111111111111111111111111111111111111", "NEX");
+  const ABC = tok("0x2222222222222222222222222222222222222222", "ABC");
+
+  it("keeps the order when token1 is the quote token", () => {
+    const v = orientPool(NEX, USDT, prices);
+    expect([v.pair, v.basePrice, v.quotePrice]).toEqual(["NEX / USDT", "F", "I"]);
+  });
+  it("flips when token0 is the quote token", () => {
+    const v = orientPool(USDT, NEX, prices);
+    expect([v.pair, v.basePrice, v.quotePrice]).toEqual(["NEX / USDT", "I", "F"]);
+  });
+  it("prefers stablecoins over BNB as the quote", () => {
+    expect(orientPool(USDT, WBNB, prices).pair).toBe("WBNB / USDT");
+    expect(orientPool(WBNB, USDT, prices).pair).toBe("WBNB / USDT");
+  });
+  it("treats WBNB and native BNB as quotes for other tokens", () => {
+    expect(orientPool(BNB, NEX, prices).pair).toBe("NEX / BNB");
+    expect(orientPool(WBNB, NEX, prices).pair).toBe("NEX / WBNB");
+  });
+  it("keeps the order when neither side is a known quote token", () => {
+    expect(orientPool(NEX, ABC, prices).pair).toBe("NEX / ABC");
+  });
+  it("works without prices (update messages)", () => {
+    const v = orientPool(USDT, NEX, null);
+    expect(v.base).toBe(NEX);
+    expect(v.basePrice).toBe(null);
+  });
+  it("matches quote tokens case-insensitively", () => {
+    expect(quoteRank(USDT.address.toLowerCase())).toBe(quoteRank(USDT.address));
+    expect(quoteRank(NEX.address)).toBe(0);
   });
 });
 
@@ -366,5 +444,45 @@ describe("findFirstNonceIncrease", () => {
       throw new Error("missing trie node");
     };
     await expect(findFirstNonceIncrease(0, 10, 0, failing)).rejects.toThrow("missing trie node");
+  });
+});
+
+describe("RPC url helpers", () => {
+  const PUB = "https://bsc-rpc.publicnode.com";
+  const KEY = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+  it("appends the public fallback once, keeping order", () => {
+    expect(parseRpcUrls(`https://rpc.ankr.com/bsc/${KEY}`, PUB)).toEqual([
+      `https://rpc.ankr.com/bsc/${KEY}`,
+      PUB
+    ]);
+    expect(parseRpcUrls(` ${PUB}/ , https://bsc-dataseed.binance.org`, PUB)).toEqual([
+      PUB,
+      "https://bsc-dataseed.binance.org"
+    ]);
+  });
+
+  it("falls back to the public RPC when RPC_URL is empty or missing", () => {
+    expect(parseRpcUrls("", PUB)).toEqual([PUB]);
+    expect(parseRpcUrls(undefined, PUB)).toEqual([PUB]);
+  });
+
+  it("hides keys in RPC urls", () => {
+    expect(maskRpcUrl(`https://rpc.ankr.com/bsc/${KEY}`)).toBe("https://rpc.ankr.com/bsc/***");
+    expect(maskRpcUrl("https://bsc-mainnet.nodereal.io/v1/0123456789abcdef0123456789abcdef")).toBe(
+      "https://bsc-mainnet.nodereal.io/v1/***"
+    );
+    expect(maskRpcUrl("https://x.example/rpc?apikey=secret")).toBe("https://x.example/rpc?***");
+    expect(maskRpcUrl("https://user:pass@x.example/bsc")).toBe("https://x.example/bsc");
+    expect(maskRpcUrl(PUB)).toBe(PUB);
+    expect(maskRpcUrl("https://1rpc.io/bnb")).toBe("https://1rpc.io/bnb");
+    expect(maskRpcUrl("not a url")).toBe("***");
+  });
+
+  it("masks urls inside ethers error text", () => {
+    const msg = `server response 401 Unauthorized (info={ "requestUrl": "https://rpc.ankr.com/bsc/${KEY}" })`;
+    const out = maskUrlsInText(msg);
+    expect(out).not.toContain(KEY);
+    expect(out).toContain("https://rpc.ankr.com/bsc/***");
   });
 });
